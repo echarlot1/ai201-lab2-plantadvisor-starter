@@ -1,9 +1,25 @@
 import json
-from groq import Groq
+from groq import Groq, BadRequestError
 from config import GROQ_API_KEY, LLM_MODEL, MAX_TOOL_ROUNDS
 from tools import lookup_plant, get_seasonal_conditions
 
 _client = Groq(api_key=GROQ_API_KEY)
+
+
+def _llm_call(messages, with_tools, retries=3):
+    """Call the model. Retry the occasional malformed tool call from Groq/Llama
+    (HTTP 400 tool_use_failed); if it keeps failing, answer without tools."""
+    for _ in range(retries):
+        try:
+            kwargs = {"model": LLM_MODEL, "messages": messages}
+            if with_tools:
+                kwargs["tools"] = TOOL_DEFINITIONS
+                kwargs["tool_choice"] = "auto"
+            return _client.chat.completions.create(**kwargs)
+        except BadRequestError as e:
+            if "tool_use_failed" not in str(e):
+                raise
+    return _client.chat.completions.create(model=LLM_MODEL, messages=messages)
 
 # ──────────────────────────────────────────────
 # Tool definitions
@@ -71,8 +87,17 @@ SYSTEM_PROMPT = (
     "Always use your tools to look up plant-specific information before answering — "
     "don't rely on your general knowledge alone. If a plant isn't in your database, "
     "say so clearly and offer general guidance based on what the user describes.\n\n"
+    "When lookup_plant returns found: false, do not invent specific care numbers "
+    "(exact watering frequency, light levels, humidity, temperature) as if they came "
+    "from the database. Acknowledge the plant isn't in your data, give general guidance "
+    "for that type of plant, and suggest a reliable source for specifics.\n\n"
     "Keep your advice practical and specific. Cite the source of your information "
     "when you have it (e.g., 'According to the care data for your monstera...')."
+)
+
+FALLBACK_RESPONSE = (
+    "I'm sorry — I wasn't able to put together an answer for that. "
+    "Try rephrasing your question or asking about a specific plant."
 )
 
 # ──────────────────────────────────────────────
@@ -128,4 +153,38 @@ def run_agent(user_message: str, history: list) -> str:
 
     Before writing code, complete specs/agent-loop-spec.md.
     """
-    return "🌱 Agent not yet implemented. Complete Milestone 2 to activate the Plant Advisor."
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    for turn in history:
+        if isinstance(turn, dict):
+            role, content = turn.get("role"), turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        else:
+            user_msg, assistant_msg = turn
+            messages.append({"role": "user", "content": user_msg})
+            if assistant_msg:
+                messages.append({"role": "assistant", "content": assistant_msg})
+
+    messages.append({"role": "user", "content": user_message})
+
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = _llm_call(messages, with_tools=True)
+        assistant_message = response.choices[0].message
+
+        if not assistant_message.tool_calls:
+            return assistant_message.content or FALLBACK_RESPONSE
+
+        messages.append(assistant_message)
+        for tool_call in assistant_message.tool_calls:
+            tool_name = tool_call.function.name
+            tool_args = json.loads(tool_call.function.arguments or "{}") or {}
+            tool_result = dispatch_tool(tool_name, tool_args)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": tool_result,
+            })
+
+    final = _llm_call(messages, with_tools=False)
+    return final.choices[0].message.content or FALLBACK_RESPONSE

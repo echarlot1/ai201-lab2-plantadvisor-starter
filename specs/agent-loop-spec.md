@@ -122,7 +122,17 @@ for tool_call in assistant_message.tool_calls:
 *The loop should stop when: (a) the LLM returns a response with no tool calls, OR (b) the MAX_TOOL_ROUNDS limit is reached. Describe how you will detect each condition and what you will return in each case.*
 
 ```
-[your answer here]
+(a) No tool calls: after each LLM call, inspect response.choices[0].message.tool_calls.
+    If it is empty/None, the model has produced a final answer — return its .content
+    (falling back to a fixed string if content is somehow empty).
+
+(b) MAX_TOOL_ROUNDS reached: the tool-execution loop runs at most MAX_TOOL_ROUNDS times.
+    If the model still wants tools after the final allowed round, I stop looping and make
+    one last LLM call with tool_choice="none" to force a text answer from the context
+    already gathered, then return that (or the fallback if empty).
+
+Together these guarantee the function always returns a user-readable string and can
+never loop forever, even if a tool keeps coming back empty and the model keeps retrying.
 ```
 
 ---
@@ -132,7 +142,10 @@ for tool_call in assistant_message.tool_calls:
 *Once the loop exits because there are no more tool calls, how do you extract the text content from the response object? What field holds the string you should return?*
 
 ```
-[your answer here]
+The text lives at response.choices[0].message.content — a plain string. choices[0] is
+the first (and only) completion, .message is the assistant message, and .content holds
+the answer whenever there are no tool_calls. I return that string directly, guarding
+against a None/empty value with a fallback so the function never returns "".
 ```
 
 ---
@@ -144,20 +157,30 @@ for tool_call in assistant_message.tool_calls:
 **Trace of a working agent turn (what tools were called and in what order):**
 
 ```
-Query: "How should I care for my calathea?"
-Round 1 tool call: [tool name, args]
-Round 2 tool call: [tool name, args] (if any)
-Final response: [brief description]
+Query: "How should I water my monstera this time of year?"
+Round 1 tool calls: lookup_plant({'plant_name': 'monstera'}) AND
+                    get_seasonal_conditions({})  — the model requested both in the
+                    same assistant message (parallel tool calls)
+Round 2: no tool calls — the model produced the final text answer
+Final response: grounded watering advice for the monstera, connected to the current
+                summer season (water more frequently, check soil every few days,
+                watch for spider mites).
 ```
 
 **What happens when you ask about a plant that isn't in the database?**
 
 ```
-[describe the behavior you observed]
+lookup_plant returns {"found": false, ...} with a guidance message. The agent
+acknowledges it has no specific data for that plant, offers general care guidance for
+the plant type, and points the user to a specialized source — without inventing
+database-style specifics. Tested with "bird of paradise" and "string of pearls".
 ```
 
 **One thing about the tool call API that surprised you:**
 
 ```
-[your answer here]
+For a no-argument tool call, the model sometimes sends function.arguments as the JSON
+string "null" rather than "{}". json.loads("null") returns None, which then crashed
+dispatch_tool on None.get("season"). I had to coerce the parsed args to an empty dict
+(json.loads(arguments or "{}") or {}) so a no-arg call is always a dict.
 ```

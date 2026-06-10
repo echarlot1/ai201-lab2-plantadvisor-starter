@@ -60,8 +60,14 @@ likely match for clean user input. Aliases are the broadest net, so they go last
 ```
 1. Direct key match: normalized in _plant_db
 2. Display name match: plant["display_name"].lower() == normalized
-3. Alias match: normalized in [alias.lower() for alias in plant["aliases"]]
+3. Scientific name match: plant["scientific_name"].lower() == normalized
+4. Alias match: normalized in [alias.lower() for alias in plant["aliases"]]
 ```
+
+Note: the original pre-filled order had three tiers (key → display → alias). I added a
+scientific-name tier because the tool definition in `agent.py` advertises scientific
+names to the LLM (its example argument is `'Monstera deliciosa'`), but that string is a
+`scientific_name`, not an alias — without this tier the agent's own example query fails.
 
 ---
 
@@ -70,7 +76,16 @@ likely match for clean user input. Aliases are the broadest net, so they go last
 *Aliases are stored as a list of strings. How will you check if the normalized input matches any alias in the list? Write your approach in pseudocode or plain English.*
 
 ```
-[your answer here]
+Iterate over each plant in the database. For each one, build a lowercased copy of
+its aliases list and test membership with `normalized in [a.lower() for a in plant["aliases"]]`.
+Lowercasing both sides makes the comparison case-insensitive, and `in` on the list
+gives an exact match against any alias (so "devil's ivy" matches but "ivy" does not,
+which is what we want — partial matches would cause false hits).
+
+The input is normalized once up front (strip + lower), so each alias only needs the
+.lower() applied. If the database grew to thousands of plants, I'd precompute a single
+flat dict mapping every key/display_name/alias -> plant slug at load time, turning the
+whole lookup into one O(1) dict access instead of scanning every plant.
 ```
 
 ---
@@ -80,7 +95,16 @@ likely match for clean user input. Aliases are the broadest net, so they go last
 *When a plant isn't found, the agent will read your message and use it to decide what to tell the user. Write the exact string you'll return — make it useful to the agent, not just to a human reading logs.*
 
 ```
-[your answer here]
+"'{name}' is not in the plant care database. Tell the user you don't have specific
+care data for this plant, then offer general houseplant guidance based on the plant
+type if you can recognize it from the name or the user's description, and suggest they
+confirm details with a specialized source. Do not invent specific watering frequencies,
+light levels, or humidity values as if they came from the database."
+
+Rationale: the message is the only context the LLM gets for a miss, so instead of a
+bare "not found" it tells the agent exactly how to degrade gracefully — acknowledge the
+gap, give general guidance, and explicitly forbid fabricating database-style specifics.
+This is the layer I tune again in Milestone 3.
 ```
 
 ---
@@ -91,17 +115,22 @@ likely match for clean user input. Aliases are the broadest net, so they go last
 
 **Test: does `"devil's ivy"` return the pothos entry?**
 ```
-[yes / no — if no, describe what happened]
+Yes — returns {"found": True, "plant": {...Pothos...}} via the alias tier.
 ```
 
 **Test: does `"SNAKE PLANT"` return the snake plant entry?**
 ```
-[yes / no — if no, describe what happened]
+Yes — uppercase is normalized to lowercase, then matched on display_name "Snake Plant".
+"  pothos " with surrounding whitespace also works, confirming strip() + lower().
 ```
 
 **One edge case you discovered while implementing:**
 ```
-[your answer here]
+"Monstera deliciosa" returned found: False at first. It's the plant's scientific_name,
+not one of its aliases, and the original 3-tier search order didn't check scientific_name
+— even though the tool definition tells the LLM it can pass scientific names (and uses
+"Monstera deliciosa" as its example). I added a scientific_name tier to the search so the
+agent's advertised behavior actually works.
 ```
 
 ---
@@ -183,12 +212,13 @@ The full season dict from `_season_data`, plus a `detected_season` boolean. Exam
 
 **Test: does calling with `season=None` return the correct season for the current month?**
 ```
-Current month: [month]
-Expected season: [season]
-Returned season: [season]
+Current month: 6 (June)
+Expected season: summer
+Returned season: summer  (detected_season = True)
 ```
 
 **Test: does calling with `season="winter"` return winter data regardless of the current month?**
 ```
-[yes / no]
+Yes — returns the winter dict with detected_season = False, even though the current
+month is June. A valid season argument overrides auto-detection.
 ```
